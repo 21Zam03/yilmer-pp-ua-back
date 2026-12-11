@@ -3,20 +3,58 @@ package com.zam.sunat_service.response;
 import com.zam.sunat_service.entity.ProgramacionSireEntity;
 import com.zam.sunat_service.entity.TicketSireEntity;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 
 public record DashboardSireResponse(
-        // Mes anterior (yyyyMM): el que normalmente se declara.
+        // Periodo consultado (yyyyMM); por defecto el mes anterior, el que normalmente se declara.
         String periodo,
+        // Cliente filtrado; null = todos los clientes.
+        String ruc,
+        String razonSocial,
         VentasSireResumenResponse ventasPeriodo,
         long clientesConVentas,
+        DashboardComprasResponse comprasPeriodo,
+        LiquidacionIgv liquidacion,
+        Cobertura cobertura,
+        // Vacío cuando se filtra por un cliente.
         List<DashboardTopClienteResponse> topClientes,
-        // Últimos 12 meses, del más antiguo al más reciente; los meses sin datos vienen en cero.
+        // 12 meses hasta el periodo consultado, del más antiguo al más reciente; los meses sin datos vienen en cero.
         List<DashboardTendenciaResponse> tendencia,
         Sincronizaciones sincronizaciones,
         Programaciones programaciones
 ) {
+
+    /**
+     * Liquidación del IGV del periodo (como el PDT 621, sin prorrata ni saldos de meses anteriores) y ganancia
+     * aproximada con lo registrado en el SIRE. Montos en soles.
+     */
+    public record LiquidacionIgv(
+            // Débito fiscal: IGV de las ventas.
+            BigDecimal igvVentas,
+            // Crédito fiscal: IGV de compras con destino DG y DGNG.
+            BigDecimal igvCompras,
+            // igvVentas - igvCompras. Negativo = saldo a favor del contribuyente.
+            BigDecimal igvPorPagar,
+            // Ventas sin IGV: importe total - IGV.
+            BigDecimal ventasSinIgv,
+            // Compras sin el IGV recuperable: total - crédito fiscal.
+            BigDecimal comprasSinIgv,
+            // ventasSinIgv - comprasSinIgv. No incluye planilla, gastos sin comprobante ni impuesto a la renta.
+            BigDecimal gananciaNeta
+    ) {
+    }
+
+    /**
+     * Cuántos clientes tienen sincronizado cada libro en el periodo. Si hay menos con compras que con ventas, el IGV
+     * por pagar y la ganancia salen inflados (faltan compras por descontar).
+     */
+    public record Cobertura(
+            long clientesVentasSincronizadas,
+            long clientesComprasSincronizadas
+    ) {
+    }
 
     /**
      * Tickets creados en los últimos {@code dias} días, por estado. erroresVigentes son los tickets en ERROR que

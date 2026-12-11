@@ -6,6 +6,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -32,8 +33,9 @@ public class DashboardController {
 
     @GetMapping("/sire")
     @PreAuthorize("hasAuthority('PERMISSION_SIRE_READ')")
-    public ResponseEntity<?> resumenSire() {
-        return ResponseEntity.ok(dashboardService.obtenerResumenSire());
+    public ResponseEntity<?> resumenSire(@RequestParam(required = false) String periodo,
+                                         @RequestParam(required = false) String ruc) {
+        return ResponseEntity.ok(dashboardService.obtenerResumenSire(periodo, ruc));
     }
 
 }

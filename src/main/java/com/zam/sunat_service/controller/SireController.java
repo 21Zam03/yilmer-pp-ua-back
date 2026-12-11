@@ -90,6 +90,26 @@ public class SireController {
         return ResponseEntity.ok(programacionService.guardarProgramacionVentas(request));
     }
 
+    // 202: SUNAT procesa la propuesta RCE en segundo plano; el frontend consulta el estado del ticket devuelto.
+    @PostMapping("/compras/sincronizar")
+    @PreAuthorize("hasAuthority('PERMISSION_SIRE_SYNC')")
+    public ResponseEntity<?> sincronizarCompras(@Valid @RequestBody SireSyncRequest request) {
+        return new ResponseEntity<>(sireService.sincronizarCompras(request), HttpStatus.ACCEPTED);
+    }
+
+    // Lee las compras ya guardadas (no llama a SUNAT). Para refrescarlas se usa /compras/sincronizar.
+    @GetMapping("/compras")
+    @PreAuthorize("hasAuthority('PERMISSION_SIRE_READ')")
+    public ResponseEntity<?> obtenerCompras(
+            @RequestParam String ruc,
+            @RequestParam String periodo,
+            @RequestParam(required = false) String searchKey,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size
+    ) {
+        return ResponseEntity.ok(sireService.obtenerCompras(ruc, periodo, searchKey, page, size));
+    }
+
     @GetMapping("/tickets/{ticketId}/estado")
     @PreAuthorize("hasAuthority('PERMISSION_SIRE_READ')")
     public ResponseEntity<?> obtenerEstadoTicket(@PathVariable Long ticketId) {

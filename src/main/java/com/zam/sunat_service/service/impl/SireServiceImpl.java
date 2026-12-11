@@ -5,8 +5,12 @@ import com.zam.sunat_service.exceptions.BusinessException;
 import com.zam.sunat_service.exceptions.NotFoundException;
 import com.zam.sunat_service.exceptions.SunatApiException;
 import com.zam.sunat_service.integration.SireApiClient;
+import com.zam.sunat_service.integration.SireComprasTxtParser;
 import com.zam.sunat_service.integration.SireVentasTxtParser;
 import com.zam.sunat_service.repository.ClientRepository;
+import com.zam.sunat_service.repository.CompraSireRepository;
+import com.zam.sunat_service.response.CompraSireResponse;
+import com.zam.sunat_service.response.ComprasSireResponse;
 import com.zam.sunat_service.repository.TicketSireRepository;
 import com.zam.sunat_service.repository.VentaSireRepository;
 import com.zam.sunat_service.request.SireSyncRequest;
@@ -32,8 +36,11 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 @Slf4j
 @Service
@@ -52,12 +59,15 @@ public class SireServiceImpl implements SireService {
     // de formato. Por debajo de 1 KB se procesa igual: un ZIP con 1 o 2 comprobantes puede pesar menos.
     private static final int TAMANO_MINIMO_CON_DATOS = 1024;
     public static final String MENSAJE_SIN_VENTAS = "SUNAT no reporta ventas para este periodo: se registraron 0 comprobantes.";
+    public static final String MENSAJE_SIN_COMPRAS = "SUNAT no reporta compras para este periodo: se registraron 0 comprobantes.";
 
     private final ClientRepository clientRepository;
     private final TicketSireRepository ticketRepository;
     private final VentaSireRepository ventaRepository;
+    private final CompraSireRepository compraRepository;
     private final SireApiClient sireApiClient;
     private final SireVentasTxtParser ventasParser;
+    private final SireComprasTxtParser comprasParser;
     private final TransactionTemplate transactionTemplate;
     private final AlertaService alertaService;
 
@@ -65,22 +75,35 @@ public class SireServiceImpl implements SireService {
     public SireServiceImpl(ClientRepository clientRepository,
                            TicketSireRepository ticketRepository,
                            VentaSireRepository ventaRepository,
+                           CompraSireRepository compraRepository,
                            SireApiClient sireApiClient,
                            SireVentasTxtParser ventasParser,
+                           SireComprasTxtParser comprasParser,
                            PlatformTransactionManager transactionManager,
                            AlertaService alertaService) {
         this.clientRepository = clientRepository;
         this.ticketRepository = ticketRepository;
         this.ventaRepository = ventaRepository;
+        this.compraRepository = compraRepository;
         this.sireApiClient = sireApiClient;
         this.ventasParser = ventasParser;
+        this.comprasParser = comprasParser;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.alertaService = alertaService;
     }
 
-    // Sin @Transactional: la llamada HTTP a SUNAT no debe retener una conexión de BD abierta.
     @Override
     public TicketSireResponse sincronizarVentas(SireSyncRequest request) {
+        return sincronizar(request, TipoLibroSire.VENTAS);
+    }
+
+    @Override
+    public TicketSireResponse sincronizarCompras(SireSyncRequest request) {
+        return sincronizar(request, TipoLibroSire.COMPRAS);
+    }
+
+    // Sin @Transactional: la llamada HTTP a SUNAT no debe retener una conexión de BD abierta.
+    private TicketSireResponse sincronizar(SireSyncRequest request, TipoLibroSire libro) {
         String ruc = request.getRuc().trim();
         String periodo = request.getPeriodo().trim();
         validarPeriodo(periodo);
@@ -93,22 +116,22 @@ public class SireServiceImpl implements SireService {
 
         // Evita pedir a SUNAT el mismo periodo dos veces mientras el primer ticket sigue en curso.
         var enCurso = ticketRepository.findFirstByClientAndPeriodoAndTipoAndEstadoInOrderByFechaCreacionDesc(
-                client, periodo, TipoLibroSire.VENTAS, ESTADOS_ACTIVOS);
+                client, periodo, libro, ESTADOS_ACTIVOS);
         if (enCurso.isPresent()) {
             return TicketSireResponse.from(enCurso.get());
         }
 
-        String numTicket = sireApiClient.generarTicketPropuestaVentas(ruc, periodo);
+        String numTicket = sireApiClient.generarTicketPropuesta(libro, ruc, periodo);
 
         TicketSireEntity ticket = new TicketSireEntity();
         ticket.setClient(client);
         ticket.setPeriodo(periodo);
-        ticket.setTipo(TipoLibroSire.VENTAS);
+        ticket.setTipo(libro);
         ticket.setNumTicket(numTicket);
         ticket.setEstado(EstadoTicketSire.PENDIENTE);
         ticket = ticketRepository.save(ticket);
 
-        log.info("SIRE ventas {} {}: ticket SUNAT {} registrado (id {})", ruc, periodo, numTicket, ticket.getTicketId());
+        log.info("SIRE {} {} {}: ticket SUNAT {} registrado (id {})", libro.getDescripcion(), ruc, periodo, numTicket, ticket.getTicketId());
         return TicketSireResponse.from(ticket);
     }
 
@@ -121,37 +144,75 @@ public class SireServiceImpl implements SireService {
     @Override
     @Transactional(readOnly = true)
     public VentasSireResponse obtenerVentas(String ruc, String periodo, String searchKey, int page, int size) {
-        String rucLimpio = ruc == null ? "" : ruc.trim();
-        String periodoLimpio = periodo == null ? "" : periodo.trim();
-        if (!RUC.matcher(rucLimpio).matches()) {
-            throw new BusinessException("El RUC debe tener 11 dígitos y empezar con 10, 15, 17 o 20");
-        }
-        if (!PERIODO.matcher(periodoLimpio).matches()) {
-            throw new BusinessException("El periodo debe tener el formato yyyyMM (ej. 202610)");
-        }
-
-        ClientEntity client = clientRepository.findByRuc(rucLimpio)
-                .orElseThrow(() -> new NotFoundException("No existe un cliente con el RUC " + rucLimpio));
-
-        Pageable pageable = PageRequest.of(
-                Math.max(page, 0),
-                Math.min(Math.max(size, 1), MAX_PAGE_SIZE),
-                Sort.by("fechaEmision", "tipoComprobante", "serie", "numero")
-        );
-        String key = searchKey == null || searchKey.isBlank() ? null : searchKey.trim();
-
-        TicketSireResponse ultimaSincronizacion = ticketRepository
-                .findFirstByClientAndPeriodoAndTipoOrderByFechaCreacionDesc(client, periodoLimpio, TipoLibroSire.VENTAS)
-                .map(TicketSireResponse::from)
-                .orElse(null);
+        String rucLimpio = validarRuc(ruc);
+        String periodoLimpio = validarFormatoPeriodo(periodo);
+        ClientEntity client = findClient(rucLimpio);
 
         return new VentasSireResponse(
                 rucLimpio,
                 periodoLimpio,
-                ultimaSincronizacion,
+                ultimaSincronizacion(client, periodoLimpio, TipoLibroSire.VENTAS),
                 ventaRepository.resumen(client, periodoLimpio),
-                PageResponse.from(ventaRepository.findByFilters(client, periodoLimpio, key, pageable).map(VentaSireResponse::from))
+                PageResponse.from(ventaRepository.findByFilters(client, periodoLimpio, limpiarBusqueda(searchKey),
+                        paginacion(page, size)).map(VentaSireResponse::from))
         );
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public ComprasSireResponse obtenerCompras(String ruc, String periodo, String searchKey, int page, int size) {
+        String rucLimpio = validarRuc(ruc);
+        String periodoLimpio = validarFormatoPeriodo(periodo);
+        ClientEntity client = findClient(rucLimpio);
+
+        return new ComprasSireResponse(
+                rucLimpio,
+                periodoLimpio,
+                ultimaSincronizacion(client, periodoLimpio, TipoLibroSire.COMPRAS),
+                compraRepository.resumen(client, periodoLimpio),
+                PageResponse.from(compraRepository.findByFilters(client, periodoLimpio, limpiarBusqueda(searchKey),
+                        paginacion(page, size)).map(CompraSireResponse::from))
+        );
+    }
+
+    private String validarRuc(String ruc) {
+        String rucLimpio = ruc == null ? "" : ruc.trim();
+        if (!RUC.matcher(rucLimpio).matches()) {
+            throw new BusinessException("El RUC debe tener 11 dígitos y empezar con 10, 15, 17 o 20");
+        }
+        return rucLimpio;
+    }
+
+    private String validarFormatoPeriodo(String periodo) {
+        String periodoLimpio = periodo == null ? "" : periodo.trim();
+        if (!PERIODO.matcher(periodoLimpio).matches()) {
+            throw new BusinessException("El periodo debe tener el formato yyyyMM (ej. 202610)");
+        }
+        return periodoLimpio;
+    }
+
+    private ClientEntity findClient(String ruc) {
+        return clientRepository.findByRuc(ruc)
+                .orElseThrow(() -> new NotFoundException("No existe un cliente con el RUC " + ruc));
+    }
+
+    private Pageable paginacion(int page, int size) {
+        return PageRequest.of(
+                Math.max(page, 0),
+                Math.min(Math.max(size, 1), MAX_PAGE_SIZE),
+                Sort.by("fechaEmision", "tipoComprobante", "serie", "numero")
+        );
+    }
+
+    private String limpiarBusqueda(String searchKey) {
+        return searchKey == null || searchKey.isBlank() ? null : searchKey.trim();
+    }
+
+    private TicketSireResponse ultimaSincronizacion(ClientEntity client, String periodo, TipoLibroSire libro) {
+        return ticketRepository
+                .findFirstByClientAndPeriodoAndTipoOrderByFechaCreacionDesc(client, periodo, libro)
+                .map(TicketSireResponse::from)
+                .orElse(null);
     }
 
     @Override
@@ -189,42 +250,11 @@ public class SireServiceImpl implements SireService {
                 return; // sigue PENDIENTE; el cron lo vuelve a consultar en el siguiente ciclo
             }
 
-            // cntCPInformados no es confiable (SUNAT envía 0 aunque el periodo tenga comprobantes):
-            // solo se usa para el log; la decisión se toma con el archivo descargado.
-            Integer informados = registro.detalleTicket() != null ? registro.detalleTicket().cntCPInformados() : null;
-
-            ArchivoReporte archivo = elegirArchivo(registro);
-            if (archivo == null) {
-                log.info("SIRE ticket {}: terminado sin archivo (cntCPInformados={})", ticket.getNumTicket(), informados);
-                guardarVentas(ticket, List.of(), EstadoTicketSire.VACIO_SIN_MOVIMIENTOS);
-                return;
+            if (ticket.getTipo() == TipoLibroSire.COMPRAS) {
+                procesarCompras(ticket, registro, ruc);
+            } else {
+                procesarVentas(ticket, registro, ruc);
             }
-
-            // Sin ventas, SUNAT lista igual un ZIP pero con nomArchivoContenido = null, y al descargarlo responde 500.
-            // Con ventas, nomArchivoContenido trae el nombre del TXT. Se cierra sin intentar la descarga.
-            if (archivo.nomArchivoContenido() == null || archivo.nomArchivoContenido().isBlank()) {
-                log.info("SIRE ticket {}: terminado sin contenido (nomArchivoContenido=null): 0 ventas", ticket.getNumTicket());
-                guardarVentas(ticket, List.of(), EstadoTicketSire.COMPLETADO, MENSAJE_SIN_VENTAS);
-                return;
-            }
-
-            actualizar(ticket, EstadoTicketSire.DESCARGANDO, null, null);
-            byte[] zip = sireApiClient.descargarArchivo(ruc, registro, archivo);
-            log.info("SIRE ticket {}: ZIP descargado ({} bytes, cntCPInformados={})", ticket.getNumTicket(), zip.length, informados);
-
-            if (zip.length == 0) {
-                guardarVentas(ticket, List.of(), EstadoTicketSire.VACIO_SIN_MOVIMIENTOS);
-                return;
-            }
-
-            List<VentaSireEntity> ventas = ventasParser.parsear(zip, ticket.getClient(), ticket.getPeriodo());
-            if (ventas.isEmpty() && zip.length >= TAMANO_MINIMO_CON_DATOS) {
-                // Un archivo de ese tamaño debería traer comprobantes: probablemente cambió el formato del TXT.
-                actualizar(ticket, EstadoTicketSire.ERROR, "El archivo de SUNAT pesa " + zip.length
-                        + " bytes pero no se encontraron comprobantes válidos", null);
-                return;
-            }
-            guardarVentas(ticket, ventas, ventas.isEmpty() ? EstadoTicketSire.VACIO_SIN_MOVIMIENTOS : EstadoTicketSire.COMPLETADO);
 
         } catch (SunatApiException e) {
             // Falla de comunicación o credenciales: se reintenta en el siguiente ciclo (hasta TIEMPO_MAXIMO_PROCESO).
@@ -235,6 +265,123 @@ public class SireServiceImpl implements SireService {
             log.error("SIRE ticket {} (RUC {}) falló", ticket.getNumTicket(), ruc, e);
             actualizar(ticket, EstadoTicketSire.ERROR, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), null);
         }
+    }
+
+    // Ticket de ventas ya terminado en SUNAT: descarga el archivo y guarda las ventas.
+    private void procesarVentas(TicketSireEntity ticket, Registro registro, String ruc) {
+        // cntCPInformados no es confiable (SUNAT envía 0 aunque el periodo tenga comprobantes):
+        // solo se usa para el log; la decisión se toma con el archivo descargado.
+        Integer informados = registro.detalleTicket() != null ? registro.detalleTicket().cntCPInformados() : null;
+
+        ArchivoReporte archivo = elegirArchivo(registro);
+        if (archivo == null) {
+            log.info("SIRE ticket {}: terminado sin archivo (cntCPInformados={})", ticket.getNumTicket(), informados);
+            guardarVentas(ticket, List.of(), EstadoTicketSire.VACIO_SIN_MOVIMIENTOS);
+            return;
+        }
+
+        // Sin ventas, SUNAT lista igual un ZIP pero con nomArchivoContenido = null, y al descargarlo responde 500.
+        // Con ventas, nomArchivoContenido trae el nombre del TXT. Se cierra sin intentar la descarga.
+        if (sinContenido(archivo)) {
+            log.info("SIRE ticket {}: terminado sin contenido (nomArchivoContenido=null): 0 ventas", ticket.getNumTicket());
+            guardarVentas(ticket, List.of(), EstadoTicketSire.COMPLETADO, MENSAJE_SIN_VENTAS);
+            return;
+        }
+
+        actualizar(ticket, EstadoTicketSire.DESCARGANDO, null, null);
+        byte[] zip = sireApiClient.descargarArchivo(TipoLibroSire.VENTAS, ruc, registro, archivo);
+        log.info("SIRE ticket {}: ZIP descargado ({} bytes, cntCPInformados={})", ticket.getNumTicket(), zip.length, informados);
+
+        if (zip.length == 0) {
+            guardarVentas(ticket, List.of(), EstadoTicketSire.VACIO_SIN_MOVIMIENTOS);
+            return;
+        }
+
+        List<VentaSireEntity> ventas = ventasParser.parsear(zip, ticket.getClient(), ticket.getPeriodo());
+        if (ventas.isEmpty() && zip.length >= TAMANO_MINIMO_CON_DATOS) {
+            // Un archivo de ese tamaño debería traer comprobantes: probablemente cambió el formato del TXT.
+            actualizar(ticket, EstadoTicketSire.ERROR, "El archivo de SUNAT pesa " + zip.length
+                    + " bytes pero no se encontraron comprobantes válidos", null);
+            return;
+        }
+        guardarVentas(ticket, ventas, ventas.isEmpty() ? EstadoTicketSire.VACIO_SIN_MOVIMIENTOS : EstadoTicketSire.COMPLETADO);
+    }
+
+    /**
+     * Ticket de compras ya terminado en SUNAT: descarga TODOS los archivos de archivoReporte, une sus
+     * comprobantes (por CAR, sin repetir) y los guarda.
+     */
+    private void procesarCompras(TicketSireEntity ticket, Registro registro, String ruc) {
+        Integer informados = registro.detalleTicket() != null ? registro.detalleTicket().cntCPInformados() : null;
+        List<ArchivoReporte> archivos = registro.archivoReporte() != null ? registro.archivoReporte() : List.of();
+        if (archivos.isEmpty()) {
+            log.info("SIRE ticket {} (compras): terminado sin archivo (cntCPInformados={})", ticket.getNumTicket(), informados);
+            guardarCompras(ticket, List.of(), EstadoTicketSire.VACIO_SIN_MOVIMIENTOS, null);
+            return;
+        }
+
+        actualizar(ticket, EstadoTicketSire.DESCARGANDO, null, null);
+        Map<String, CompraSireEntity> compras = new LinkedHashMap<>();
+        int conContenido = 0;
+        long bytesTotales = 0;
+        for (ArchivoReporte archivo : archivos) {
+            byte[] zip;
+            try {
+                zip = sireApiClient.descargarArchivo(TipoLibroSire.COMPRAS, ruc, registro, archivo);
+            } catch (SunatApiException e) {
+                // Como en ventas, un archivo sin contenido (nomArchivoContenido = null) puede responder error al
+                // descargarlo: se omite. Si el archivo sí tenía contenido, el error se propaga y se reintenta.
+                if (sinContenido(archivo)) {
+                    log.info("SIRE ticket {} (compras): {} sin contenido no se pudo descargar; se omite ({})",
+                            ticket.getNumTicket(), archivo.nomArchivoReporte(), e.getMessage());
+                    continue;
+                }
+                throw e;
+            }
+            log.info("SIRE ticket {} (compras): {} descargado ({} bytes, cntCPInformados={})",
+                    ticket.getNumTicket(), archivo.nomArchivoReporte(), zip.length, informados);
+            if (zip.length == 0) {
+                continue;
+            }
+            conContenido++;
+            bytesTotales += zip.length;
+            for (CompraSireEntity compra : comprasParser.parsear(zip, ticket.getClient(), ticket.getPeriodo())) {
+                compras.put(compra.getCar(), compra);
+            }
+        }
+
+        if (compras.isEmpty() && bytesTotales >= TAMANO_MINIMO_CON_DATOS) {
+            // Archivos de ese tamaño deberían traer comprobantes: probablemente cambió el formato del TXT.
+            actualizar(ticket, EstadoTicketSire.ERROR, "Los archivos de SUNAT pesan " + bytesTotales
+                    + " bytes pero no se encontraron comprobantes válidos", null);
+            return;
+        }
+        if (compras.isEmpty()) {
+            // Ningún archivo trajo datos: igual que ventas, se cierra como completado con 0 comprobantes.
+            guardarCompras(ticket, List.of(), conContenido == 0 ? EstadoTicketSire.COMPLETADO : EstadoTicketSire.VACIO_SIN_MOVIMIENTOS,
+                    conContenido == 0 ? MENSAJE_SIN_COMPRAS : null);
+            return;
+        }
+        guardarCompras(ticket, new ArrayList<>(compras.values()), EstadoTicketSire.COMPLETADO, null);
+    }
+
+    // Reemplaza las compras del periodo y cierra el ticket en una sola transacción: o queda todo o nada.
+    private void guardarCompras(TicketSireEntity ticket, List<CompraSireEntity> compras, EstadoTicketSire estadoFinal,
+                                String mensaje) {
+        transactionTemplate.executeWithoutResult(status -> {
+            int borradas = compraRepository.deleteByClientAndPeriodo(ticket.getClient(), ticket.getPeriodo());
+            compraRepository.saveAll(compras);
+            ticket.setEstado(estadoFinal);
+            ticket.setMensaje(mensaje);
+            ticket.setCantidadRegistros(compras.size());
+            ticketRepository.save(ticket);
+            log.info("SIRE compras {} {}: {} comprobantes guardados ({} reemplazados), ticket {} -> {}",
+                    ticket.getClient().getRuc(), ticket.getPeriodo(), compras.size(), borradas, ticket.getNumTicket(), estadoFinal);
+        });
+    }
+
+    private boolean sinContenido(ArchivoReporte archivo) {
+        return archivo.nomArchivoContenido() == null || archivo.nomArchivoContenido().isBlank();
     }
 
     private void guardarVentas(TicketSireEntity ticket, List<VentaSireEntity> ventas, EstadoTicketSire estadoFinal) {

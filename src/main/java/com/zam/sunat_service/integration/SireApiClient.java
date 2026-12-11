@@ -1,5 +1,6 @@
 package com.zam.sunat_service.integration;
 
+import com.zam.sunat_service.entity.TipoLibroSire;
 import com.zam.sunat_service.exceptions.SunatApiException;
 import com.zam.sunat_service.response.sunat.SireConsultaTicketsResponse;
 import com.zam.sunat_service.response.sunat.SireErrorResponse;
@@ -26,11 +27,6 @@ import java.util.function.Function;
 @Component
 public class SireApiClient {
 
-    // Código de libro del RVIE (Registro de Ventas e Ingresos Electrónico).
-    public static final String COD_LIBRO_RVIE = "140000";
-    // 0 = TXT, 1 = Excel.
-    private static final String COD_TIPO_ARCHIVO_TXT = "0";
-
     private final RestTemplate restTemplate;
     private final SunatAuthService sunatAuthService;
     private final String baseUrl;
@@ -48,10 +44,18 @@ public class SireApiClient {
      * Servicio 5.18: solicita la descarga de la propuesta RVIE del periodo. Devuelve el número de ticket.
      */
     public String generarTicketPropuestaVentas(String ruc, String periodo) {
-        SireTicketResponse response = conToken(ruc, "generar el ticket de ventas", token -> restTemplate.exchange(
-                baseUrl + "/rvie/propuesta/web/propuesta/{periodo}/exportapropuesta?codTipoArchivo={codTipoArchivo}",
+        return generarTicketPropuesta(TipoLibroSire.VENTAS, ruc, periodo);
+    }
+
+    /**
+     * Solicita la descarga de la propuesta del libro (RVIE: exportapropuesta, RCE: exportacioncomprobantepropuesta).
+     * Devuelve el número de ticket.
+     */
+    public String generarTicketPropuesta(TipoLibroSire libro, String ruc, String periodo) {
+        SireTicketResponse response = conToken(ruc, "generar el ticket de " + libro.getDescripcion(), token -> restTemplate.exchange(
+                baseUrl + libro.getRutaGenerarTicket(),
                 HttpMethod.GET, request(token, MediaType.APPLICATION_JSON), SireTicketResponse.class,
-                periodo, COD_TIPO_ARCHIVO_TXT
+                periodo
         ).getBody());
 
         if (response == null || response.numTicket() == null || response.numTicket().isBlank()) {
@@ -81,16 +85,25 @@ public class SireApiClient {
     }
 
     /**
-     * Servicio 5.17: descarga el archivo (ZIP) generado por el ticket.
+     * Servicio 5.17: descarga el archivo (ZIP) de ventas generado por el ticket.
      */
     public byte[] descargarArchivo(String ruc, SireConsultaTicketsResponse.Registro registro,
+                                   SireConsultaTicketsResponse.ArchivoReporte archivo) {
+        return descargarArchivo(TipoLibroSire.VENTAS, ruc, registro, archivo);
+    }
+
+    /**
+     * Servicio 5.17: descarga el archivo (ZIP) generado por el ticket. Todos los parámetros salvo codLibro salen
+     * de la consulta del ticket (registro y archivoReporte); codTipoArchivoReporte null se envía vacío.
+     */
+    public byte[] descargarArchivo(TipoLibroSire libro, String ruc, SireConsultaTicketsResponse.Registro registro,
                                    SireConsultaTicketsResponse.ArchivoReporte archivo) {
         ResponseEntity<byte[]> respuesta = conToken(ruc, "descargar el archivo " + archivo.nomArchivoReporte(), token -> restTemplate.exchange(
                 baseUrl + "/rvierce/gestionprocesosmasivos/web/masivo/archivoreporte"
                         + "?nomArchivoReporte={nomArchivo}&codTipoArchivoReporte={codTipo}&codLibro={codLibro}"
                         + "&numTicket={numTicket}&perTributario={periodo}&codProceso={codProceso}",
                 HttpMethod.GET, request(token, MediaType.ALL), byte[].class,
-                archivo.nomArchivoReporte(), archivo.codTipoArchivoReporte(), COD_LIBRO_RVIE,
+                archivo.nomArchivoReporte(), archivo.codTipoArchivoReporte(), libro.getCodLibro(),
                 registro.numTicket(), registro.perTributario(), registro.codProceso()
         ));
         byte[] contenido = respuesta.getBody();

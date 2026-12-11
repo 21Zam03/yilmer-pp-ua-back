@@ -64,8 +64,10 @@ class SireServiceImplTest {
         RestTemplate restTemplate = new RestTemplate();
         sunat = MockRestServiceServer.bindTo(restTemplate).build();
         SireApiClient apiClient = new SireApiClient(restTemplate, authService, BASE);
-        service = new SireServiceImpl(clientRepository, ticketRepository, ventaRepository, apiClient,
-                new SireVentasTxtParser(), mock(PlatformTransactionManager.class), mock(AlertaService.class));
+        service = new SireServiceImpl(clientRepository, ticketRepository, ventaRepository,
+                mock(com.zam.sunat_service.repository.CompraSireRepository.class), apiClient,
+                new SireVentasTxtParser(), new com.zam.sunat_service.integration.SireComprasTxtParser(),
+                mock(PlatformTransactionManager.class), mock(AlertaService.class));
 
         client = new ClientEntity();
         client.setRuc(RUC);

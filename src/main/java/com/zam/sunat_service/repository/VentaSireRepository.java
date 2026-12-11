@@ -63,7 +63,7 @@ public interface VentaSireRepository extends JpaRepository<VentaSireEntity, Long
     """)
     VentasSireResumenResponse resumen(@Param("client") ClientEntity client, @Param("periodo") String periodo);
 
-    // --- Dashboard: todos los clientes ---
+    // --- Dashboard: todos los clientes, o solo uno si se pasa :ruc ---
 
     @Query("""
     SELECT new com.zam.sunat_service.response.VentasSireResumenResponse(
@@ -72,12 +72,15 @@ public interface VentaSireRepository extends JpaRepository<VentaSireEntity, Long
             SUM(v.igv),
             SUM(v.importeTotal))
     FROM VentaSireEntity v
-    WHERE v.periodo = :periodo
+    WHERE v.periodo = :periodo AND (:ruc IS NULL OR v.client.ruc = :ruc)
     """)
-    VentasSireResumenResponse resumenPeriodo(@Param("periodo") String periodo);
+    VentasSireResumenResponse resumenPeriodo(@Param("periodo") String periodo, @Param("ruc") String ruc);
 
-    @Query("SELECT COUNT(DISTINCT v.client) FROM VentaSireEntity v WHERE v.periodo = :periodo")
-    long countClientesConVentas(@Param("periodo") String periodo);
+    @Query("""
+    SELECT COUNT(DISTINCT v.client) FROM VentaSireEntity v
+    WHERE v.periodo = :periodo AND (:ruc IS NULL OR v.client.ruc = :ruc)
+    """)
+    long countClientesConVentas(@Param("periodo") String periodo, @Param("ruc") String ruc);
 
     @Query("""
     SELECT new com.zam.sunat_service.response.DashboardTopClienteResponse(
@@ -94,10 +97,11 @@ public interface VentaSireRepository extends JpaRepository<VentaSireEntity, Long
     SELECT new com.zam.sunat_service.response.DashboardTendenciaResponse(
             v.periodo, COUNT(v), SUM(v.importeTotal), COUNT(DISTINCT v.client))
     FROM VentaSireEntity v
-    WHERE v.periodo BETWEEN :desde AND :hasta
+    WHERE v.periodo BETWEEN :desde AND :hasta AND (:ruc IS NULL OR v.client.ruc = :ruc)
     GROUP BY v.periodo
     ORDER BY v.periodo
     """)
-    List<DashboardTendenciaResponse> tendencia(@Param("desde") String desde, @Param("hasta") String hasta);
+    List<DashboardTendenciaResponse> tendencia(@Param("desde") String desde, @Param("hasta") String hasta,
+                                               @Param("ruc") String ruc);
 
 }

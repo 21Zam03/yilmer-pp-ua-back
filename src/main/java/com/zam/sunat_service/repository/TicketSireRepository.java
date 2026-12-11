@@ -34,6 +34,15 @@ public interface TicketSireRepository extends JpaRepository<TicketSireEntity, Lo
 
     // --- Dashboard ---
 
+    /** Clientes con el libro sincronizado en el periodo (algún ticket con alguno de los estados dados). */
+    @Query("""
+    SELECT COUNT(DISTINCT t.client) FROM TicketSireEntity t
+    WHERE t.periodo = :periodo AND t.tipo = :tipo AND t.estado IN :estados
+      AND (:ruc IS NULL OR t.client.ruc = :ruc)
+    """)
+    long countClientesSincronizados(@Param("periodo") String periodo, @Param("tipo") TipoLibroSire tipo,
+                                    @Param("estados") Collection<EstadoTicketSire> estados, @Param("ruc") String ruc);
+
     /** Filas [EstadoTicketSire, Long]: tickets creados desde la fecha indicada, agrupados por estado. */
     @Query("SELECT t.estado, COUNT(t) FROM TicketSireEntity t WHERE t.fechaCreacion >= :desde GROUP BY t.estado")
     List<Object[]> contarPorEstadoDesde(@Param("desde") LocalDateTime desde);
